@@ -1,0 +1,20 @@
+agents:
+  - provider: openai
+    model: gpt-5.2
+    tier: large
+    roles: [summary, title, general]
+  - provider: openai
+    model: gpt-4.1
+    tier: large
+    roles: [summary, title, general]
+  - provider: ollama
+    model: llama3.2
+    base_url: http://localhost:11434/v1
+    tier: small
+    roles: [search, scrape]
+
+# Either store the token directly, or reference an env var like "$JINA_TOKEN".
+jina_token: "$JINA_TOKEN"
+
+# Where to save final Markdown reports (relative to the current working directory).
+reports_dir: "reports"
