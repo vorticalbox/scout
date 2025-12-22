@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/shared"
+	"charm.land/fantasy"
 )
 
 type ExpandResult struct {
@@ -28,7 +27,7 @@ func (e expandAttemptError) Error() string {
 
 // ExpandPlan asks the orchestrator model to append additional tasks if needed.
 // It returns an empty slice when no additional tasks are required.
-func ExpandPlan(ctx context.Context, client *openai.Client, model string, agents []AgentOption, goal string, plan Plan, results map[string]string, maxNewTasks int) ([]Task, error) {
+func ExpandPlan(ctx context.Context, model fantasy.LanguageModel, agents []AgentOption, goal string, plan Plan, results map[string]string, maxNewTasks int) ([]Task, error) {
 	availableJSON, _ := json.Marshal(agents)
 	planJSON, _ := json.Marshal(plan)
 
@@ -101,7 +100,7 @@ func ExpandPlan(ctx context.Context, client *openai.Client, model string, agents
 		string(completedJSON),
 	)
 
-	raw, err := expandOnce(ctx, client, model, system, user)
+	raw, err := callTextModel(ctx, model, system, user)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +118,7 @@ If the original intent is unclear, return {"tasks": []}.
 `)
 	repairUser := fmt.Sprintf("Validation error:\n%s\n\nOriginal JSON:\n%s\n\nReturn corrected JSON.", vErr.Error(), raw)
 
-	raw2, err := expandOnce(ctx, client, model, repairSystem, repairUser)
+	raw2, err := callTextModel(ctx, model, repairSystem, repairUser)
 	if err != nil {
 		return nil, err
 	}
@@ -128,37 +127,6 @@ If the original intent is unclear, return {"tasks": []}.
 		return nil, expandAttemptError{raw: raw2, err: vErr2}
 	}
 	return tasks2, nil
-}
-
-func expandOnce(ctx context.Context, client *openai.Client, model string, system string, user string) (string, error) {
-	resp, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-		Model: shared.ChatModel(model),
-		Messages: []openai.ChatCompletionMessageParamUnion{
-			openai.SystemMessage(system),
-			openai.UserMessage(user),
-		},
-		ResponseFormat: expandResponseFormat(),
-	})
-	if err != nil {
-		// Some model deployments may not support json_schema; fall back to json_object.
-		rf := shared.NewResponseFormatJSONObjectParam()
-		resp2, err2 := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-			Model: shared.ChatModel(model),
-			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.SystemMessage(system),
-				openai.UserMessage(user),
-			},
-			ResponseFormat: openai.ChatCompletionNewParamsResponseFormatUnion{OfJSONObject: &rf},
-		})
-		if err2 != nil {
-			return "", fmt.Errorf("expand completion: %w", err)
-		}
-		resp = resp2
-	}
-	if len(resp.Choices) == 0 {
-		return "", fmt.Errorf("expand returned no choices")
-	}
-	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
 }
 
 func validateExpandedTasks(raw string, plan Plan, agents []AgentOption, maxNewTasks int) ([]Task, error) {

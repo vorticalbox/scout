@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/fantasy"
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/stopwatch"
@@ -18,8 +19,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/shared"
 
 	"scout/internal/agent"
 	"scout/internal/config"
@@ -301,7 +300,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		switch msg.String() {
-		case "q", "esc":
+		case "esc":
 			return m, tea.Quit
 		case "tab":
 			m.toggleFocus()
@@ -859,10 +858,6 @@ func (m *model) planCmd(goal string) tea.Cmd {
 		if err != nil {
 			return finalMsg{err: err}
 		}
-		c, err := m.pool.Get(orc.Provider, orc.BaseURL)
-		if err != nil {
-			return finalMsg{err: err}
-		}
 
 		agents := make([]orchestrator.AgentOption, 0, len(m.cfg.Agents))
 		for _, a := range m.cfg.Agents {
@@ -879,7 +874,11 @@ func (m *model) planCmd(goal string) tea.Cmd {
 		if m.runCtx != nil {
 			ctx = m.runCtx
 		}
-		plan, err := orchestrator.MakePlan(ctx, c, orc.Model, agents, goal)
+		lm, err := m.pool.GetModel(ctx, orc.Provider, orc.BaseURL, orc.Model)
+		if err != nil {
+			return finalMsg{err: err}
+		}
+		plan, err := orchestrator.MakePlan(ctx, lm, agents, goal)
 		if err != nil {
 			return finalMsg{err: err}
 		}
@@ -893,28 +892,19 @@ func (m *model) summaryCmd(goal string) tea.Cmd {
 		if err != nil {
 			return summaryMsg{err: err}
 		}
-		c, err := m.pool.Get(a.Provider, a.BaseURL)
-		if err != nil {
-			return summaryMsg{err: err}
-		}
 		ctx := m.ctx
 		if m.runCtx != nil {
 			ctx = m.runCtx
 		}
-		resp, err := c.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-			Model: shared.ChatModel(a.Model),
-			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.SystemMessage("Write a very short summary of the user's request for a status line. Return plain text only, no quotes, no markdown. Max ~90 characters."),
-				openai.UserMessage(strings.TrimSpace(goal)),
-			},
-		})
+		lm, err := m.pool.GetModel(ctx, a.Provider, a.BaseURL, a.Model)
 		if err != nil {
 			return summaryMsg{err: err}
 		}
-		if len(resp.Choices) == 0 {
-			return summaryMsg{err: fmt.Errorf("summary returned no choices")}
+		text, err := callTextModel(ctx, lm, "Write a very short summary of the user's request for a status line. Return plain text only, no quotes, no markdown. Max ~90 characters.", strings.TrimSpace(goal))
+		if err != nil {
+			return summaryMsg{err: err}
 		}
-		return summaryMsg{text: strings.TrimSpace(resp.Choices[0].Message.Content)}
+		return summaryMsg{text: strings.TrimSpace(text)}
 	}
 }
 
@@ -924,28 +914,19 @@ func (m *model) titleCmd(goal string) tea.Cmd {
 		if err != nil {
 			return titleMsg{err: err}
 		}
-		c, err := m.pool.Get(a.Provider, a.BaseURL)
-		if err != nil {
-			return titleMsg{err: err}
-		}
 		ctx := m.ctx
 		if m.runCtx != nil {
 			ctx = m.runCtx
 		}
-		resp, err := c.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-			Model: shared.ChatModel(a.Model),
-			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.SystemMessage("Generate a short title for the user's request. 2-6 words. Title Case. No quotes. No markdown. No trailing punctuation."),
-				openai.UserMessage(strings.TrimSpace(goal)),
-			},
-		})
+		lm, err := m.pool.GetModel(ctx, a.Provider, a.BaseURL, a.Model)
 		if err != nil {
 			return titleMsg{err: err}
 		}
-		if len(resp.Choices) == 0 {
-			return titleMsg{err: fmt.Errorf("title returned no choices")}
+		text, err := callTextModel(ctx, lm, "Generate a short title for the user's request. 2-6 words. Title Case. No quotes. No markdown. No trailing punctuation.", strings.TrimSpace(goal))
+		if err != nil {
+			return titleMsg{err: err}
 		}
-		return titleMsg{text: strings.TrimSpace(resp.Choices[0].Message.Content)}
+		return titleMsg{text: strings.TrimSpace(text)}
 	}
 }
 
@@ -1030,10 +1011,6 @@ func (m *model) expandCmd() tea.Cmd {
 		if err != nil {
 			return expandedMsg{err: err}
 		}
-		c, err := m.pool.Get(orc.Provider, orc.BaseURL)
-		if err != nil {
-			return expandedMsg{err: err}
-		}
 
 		agents := make([]orchestrator.AgentOption, 0, len(m.cfg.Agents))
 		for _, a := range m.cfg.Agents {
@@ -1056,7 +1033,11 @@ func (m *model) expandCmd() tea.Cmd {
 			return expandedMsg{tasks: nil}
 		}
 
-		tasks, err := orchestrator.ExpandPlan(ctx, c, orc.Model, agents, m.runGoal, m.plan, m.results, budget)
+		lm, err := m.pool.GetModel(ctx, orc.Provider, orc.BaseURL, orc.Model)
+		if err != nil {
+			return expandedMsg{err: err}
+		}
+		tasks, err := orchestrator.ExpandPlan(ctx, lm, agents, m.runGoal, m.plan, m.results, budget)
 		if err != nil {
 			return expandedMsg{err: err}
 		}
@@ -1074,10 +1055,6 @@ func (m *model) listenAgentEventsCmd() tea.Cmd {
 func (m *model) finalCmd() tea.Cmd {
 	return func() tea.Msg {
 		orc, err := m.cfg.ResolveOrchestrator()
-		if err != nil {
-			return finalMsg{err: err}
-		}
-		c, err := m.pool.Get(orc.Provider, orc.BaseURL)
 		if err != nil {
 			return finalMsg{err: err}
 		}
@@ -1118,20 +1095,15 @@ func (m *model) finalCmd() tea.Cmd {
 		if m.runCtx != nil {
 			ctx = m.runCtx
 		}
-		resp, err := c.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-			Model: shared.ChatModel(orc.Model),
-			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.SystemMessage("You are an orchestrator model. Combine results. Respond in GitHub-flavored Markdown. Do not ask clarifying questions; make reasonable assumptions, state them briefly, and provide a complete answer. Do not include internal planning, checklists, or task lists."),
-				openai.UserMessage(b.String()),
-			},
-		})
+		lm, err := m.pool.GetModel(ctx, orc.Provider, orc.BaseURL, orc.Model)
 		if err != nil {
 			return finalMsg{err: err}
 		}
-		if len(resp.Choices) == 0 {
-			return finalMsg{err: fmt.Errorf("final synthesis returned no choices")}
+		text, err := callTextModel(ctx, lm, "You are an orchestrator model. Combine results. Respond in GitHub-flavored Markdown. Do not ask clarifying questions; make reasonable assumptions, state them briefly, and provide a complete answer. Do not include internal planning, checklists, or task lists.", b.String())
+		if err != nil {
+			return finalMsg{err: err}
 		}
-		return finalMsg{text: strings.TrimSpace(resp.Choices[0].Message.Content)}
+		return finalMsg{text: strings.TrimSpace(text)}
 	}
 }
 
@@ -1348,6 +1320,29 @@ func formatElapsed(d time.Duration) string {
 	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
+func callTextModel(ctx context.Context, model fantasy.LanguageModel, system string, user string) (string, error) {
+	resp, err := model.Generate(ctx, fantasy.Call{
+		Prompt: fantasy.Prompt{
+			fantasy.NewSystemMessage(system),
+			fantasy.NewUserMessage(user),
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(responseText(resp.Content)), nil
+}
+
+func responseText(content fantasy.ResponseContent) string {
+	var b strings.Builder
+	for _, c := range content {
+		if text, ok := fantasy.AsContentType[fantasy.TextContent](c); ok {
+			b.WriteString(text.Text)
+		}
+	}
+	return b.String()
+}
+
 func (m *model) toggleFocus() {
 	if m.state != statePrompt {
 		return
@@ -1410,7 +1405,7 @@ func (m *model) runTaskCmd(t orchestrator.Task) tea.Cmd {
 			ctx = m.runCtx
 		}
 
-		c, err := m.pool.Get(t.Agent.Provider, t.Agent.BaseURL)
+		lm, err := m.pool.GetModel(ctx, t.Agent.Provider, t.Agent.BaseURL, t.Agent.Model)
 		if err != nil {
 			return taskDoneMsg{id: t.ID, err: err}
 		}
@@ -1422,7 +1417,7 @@ func (m *model) runTaskCmd(t orchestrator.Task) tea.Cmd {
 				prior["previous_report_path"] = strings.TrimSpace(m.lastPath)
 			}
 		}
-		res, err := agent.RunTask(ctx, c, t.Agent.Model, m.workDir, m.runGoal, t.Prompt, prior, m.cfg.JinaToken, func(ev agent.Event) {
+		res, err := agent.RunTask(ctx, lm, m.workDir, m.runGoal, t.Prompt, prior, m.cfg.JinaToken, func(ev agent.Event) {
 			ev.TaskID = t.ID
 			select {
 			case m.eventCh <- ev:

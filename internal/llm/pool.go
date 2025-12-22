@@ -1,70 +1,76 @@
 package llm
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
+	"charm.land/fantasy"
+	"charm.land/fantasy/providers/openai"
+	"charm.land/fantasy/providers/openaicompat"
 )
 
 type Pool struct {
 	openAIKey string
 
-	mu      sync.Mutex
-	clients map[string]*openai.Client
+	mu        sync.Mutex
+	providers map[string]fantasy.Provider
 }
 
 func NewPoolFromEnv() *Pool {
 	return &Pool{
 		openAIKey: strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
-		clients:   map[string]*openai.Client{},
+		providers: map[string]fantasy.Provider{},
 	}
 }
 
-func (p *Pool) Get(provider string, baseURL string) (*openai.Client, error) {
+func (p *Pool) GetModel(ctx context.Context, provider string, baseURL string, model string) (fantasy.LanguageModel, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	baseURL = strings.TrimSpace(baseURL)
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil, fmt.Errorf("model is required")
+	}
 
 	key := provider + "|" + baseURL
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if c, ok := p.clients[key]; ok {
-		return c, nil
+	prov, ok := p.providers[key]
+	if !ok {
+		var err error
+		prov, err = p.newProvider(provider, baseURL)
+		if err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
+		p.providers[key] = prov
 	}
-
-	c, err := p.newClient(provider, baseURL)
-	if err != nil {
-		return nil, err
-	}
-	p.clients[key] = c
-	return c, nil
+	p.mu.Unlock()
+	return prov.LanguageModel(ctx, model)
 }
 
-func (p *Pool) newClient(provider string, baseURL string) (*openai.Client, error) {
-	var c openai.Client
+func (p *Pool) newProvider(provider string, baseURL string) (fantasy.Provider, error) {
 	switch provider {
 	case "openai":
 		if p.openAIKey == "" {
 			return nil, fmt.Errorf("OPENAI_API_KEY is not set (required for provider=openai)")
 		}
-		c = openai.NewClient(option.WithAPIKey(p.openAIKey))
+		opts := []openai.Option{openai.WithAPIKey(p.openAIKey)}
+		if baseURL != "" {
+			opts = append(opts, openai.WithBaseURL(baseURL))
+		}
+		return openai.New(opts...)
 	case "ollama":
 		if baseURL == "" {
 			baseURL = "http://localhost:11434/v1"
 		}
-		// Ollama can expose an OpenAI-compatible API under /v1. It doesn't require an API key
-		// but many SDKs expect one, so we provide a harmless placeholder.
-		c = openai.NewClient(
-			option.WithBaseURL(baseURL),
-			option.WithAPIKey("ollama"),
+		return openaicompat.New(
+			openaicompat.WithBaseURL(baseURL),
+			openaicompat.WithAPIKey("ollama"),
 		)
 	default:
 		return nil, fmt.Errorf("unknown provider %q", provider)
 	}
-	return &c, nil
 }

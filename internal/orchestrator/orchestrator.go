@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/shared"
+	"charm.land/fantasy"
 )
 
 type Plan struct {
@@ -45,7 +44,7 @@ const (
 	maxPlanTasks = 40
 )
 
-func MakePlan(ctx context.Context, client *openai.Client, model string, agents []AgentOption, userGoal string) (Plan, error) {
+func MakePlan(ctx context.Context, model fantasy.LanguageModel, agents []AgentOption, userGoal string) (Plan, error) {
 	availableJSON, _ := json.Marshal(agents)
 
 	system := strings.TrimSpace(`
@@ -89,57 +88,34 @@ Task schema (all required unless noted):
 		string(availableJSON),
 	)
 
-	resp, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-		Model: shared.ChatModel(model),
-		Messages: []openai.ChatCompletionMessageParamUnion{
-			openai.SystemMessage(system),
-			openai.UserMessage(user),
-		},
-		ResponseFormat: planResponseFormat(),
-	})
+	raw, err := callTextModel(ctx, model, system, user)
 	if err != nil {
-		// Some model deployments may not support json_schema; fall back to json_object.
-		rf := shared.NewResponseFormatJSONObjectParam()
-		resp2, err2 := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-			Model: shared.ChatModel(model),
-			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.SystemMessage(system),
-				openai.UserMessage(user),
-			},
-			ResponseFormat: openai.ChatCompletionNewParamsResponseFormatUnion{OfJSONObject: &rf},
-		})
-		if err2 != nil {
-			return Plan{}, fmt.Errorf("orchestrator completion (fallback): %w (first attempt: %v)", err2, err)
-		}
-		resp = resp2
+		return Plan{}, fmt.Errorf("orchestrator completion: %w", err)
 	}
-	if len(resp.Choices) == 0 {
-		return Plan{}, fmt.Errorf("orchestrator returned no choices")
-	}
-
-	raw := strings.TrimSpace(resp.Choices[0].Message.Content)
 	plan, err := parsePlanJSON(raw)
 	if err != nil {
-		return Plan{}, err
+		repairSystem := strings.TrimSpace(`
+You fix JSON outputs from an orchestrator model.
+Return ONLY valid JSON matching the required schema. Do not add commentary.
+If the original intent is unclear, return {"title":"Plan","tasks": []}.
+`)
+		repairUser := fmt.Sprintf("Validation error:\n%s\n\nOriginal JSON:\n%s\n\nReturn corrected JSON.", err.Error(), raw)
+		raw2, err2 := callTextModel(ctx, model, repairSystem, repairUser)
+		if err2 != nil {
+			return Plan{}, fmt.Errorf("orchestrator JSON repair failed: %w (original error: %v)", err2, err)
+		}
+		plan, err = parsePlanJSON(raw2)
+		if err != nil {
+			return Plan{}, err
+		}
 	}
 	// If the model ignored the task cap, retry once with an explicit correction request.
 	if len(plan.Tasks) > maxPlanTasks {
 		correction := fmt.Sprintf("%s\n\nIMPORTANT: Your plan MUST have <= %d tasks total.", user, maxPlanTasks)
-		resp2, err2 := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-			Model: shared.ChatModel(model),
-			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.SystemMessage(system),
-				openai.UserMessage(correction),
-			},
-			ResponseFormat: planResponseFormat(),
-		})
+		raw2, err2 := callTextModel(ctx, model, system, correction)
 		if err2 != nil {
 			return Plan{}, fmt.Errorf("orchestrator produced too many tasks (%d > %d) and retry failed: %w", len(plan.Tasks), maxPlanTasks, err2)
 		}
-		if len(resp2.Choices) == 0 {
-			return Plan{}, fmt.Errorf("orchestrator produced too many tasks (%d > %d) and retry returned no choices", len(plan.Tasks), maxPlanTasks)
-		}
-		raw2 := strings.TrimSpace(resp2.Choices[0].Message.Content)
 		plan2, err2 := parsePlanJSON(raw2)
 		if err2 != nil {
 			return Plan{}, fmt.Errorf("orchestrator produced too many tasks (%d > %d) and retry parse failed: %w", len(plan.Tasks), maxPlanTasks, err2)

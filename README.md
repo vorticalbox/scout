@@ -6,6 +6,7 @@ Scout is a terminal-based, multi-agent research and coding assistant. It opens a
 - TUI workflow: prompt → plan → parallel task execution → final report.
 - Multiple agents with roles (orchestrator, search, scrape, summary, title, code, files).
 - Local repo tools for listing/searching/reading files within the working directory.
+- Built on the Charm Fantasy SDK for provider/model access and tool calling.
 - Optional web search/scrape via Jina.
 - Reports saved as Markdown with stable, sanitized filenames.
 
