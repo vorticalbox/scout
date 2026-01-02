@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -30,6 +31,9 @@ func Run(_ []string) error {
 		tea.WithAltScreen(),
 	)
 	if _, err := p.Run(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
 		return fmt.Errorf("tui run: %w", err)
 	}
 	return nil
