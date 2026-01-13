@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -11,9 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/packages/param"
-	"github.com/openai/openai-go/v3/shared"
+	"charm.land/fantasy"
 
 	"scout/tools"
 )
@@ -190,8 +187,7 @@ const (
 
 func RunTask(
 	ctx context.Context,
-	client *openai.Client,
-	model string,
+	lm fantasy.LanguageModel,
 	workDir string,
 	goal string,
 	taskPrompt string,
@@ -199,6 +195,9 @@ func RunTask(
 	jinaToken string,
 	report func(Event),
 ) (Result, error) {
+	if lm == nil {
+		return Result{}, fmt.Errorf("language model is nil")
+	}
 	if strings.TrimSpace(workDir) == "" {
 		if wd, err := os.Getwd(); err == nil {
 			workDir = wd
@@ -266,317 +265,159 @@ Output rules (important):
 		strings.TrimSpace(priorBlock.String()),
 	))
 
-	messages := []openai.ChatCompletionMessageParamUnion{
-		openai.SystemMessage(system),
-		openai.UserMessage(user),
-	}
-
 	sources := newSourceTracker()
 
-	toolSearch := openai.ChatCompletionToolUnionParam{
-		OfFunction: &openai.ChatCompletionFunctionToolParam{
-			Function: shared.FunctionDefinitionParam{
-				Name:        "web_search",
-				Description: param.NewOpt("Search the web (via Jina) for relevant documents and summaries."),
-				Strict:      param.NewOpt(true),
-				Parameters: shared.FunctionParameters{
-					"type": "object",
-					"properties": map[string]any{
-						"query": map[string]any{"type": "string"},
-					},
-					"required":             []string{"query"},
-					"additionalProperties": false,
-				},
-			},
-		},
-	}
+	toolSearch := fantasy.NewAgentTool("web_search", "Search the web (via Jina) for relevant documents and summaries.", func(ctx context.Context, input WebSearchArgs, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		sources.add("web_search", input.Query, "query")
+		out, err := tools.WebSearchWithToken(ctx, input.Query, jinaToken)
+		if err != nil {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("ERROR: %v", err)), nil
+		}
+		out = truncateRunesWithNote(out, maxToolOutputRunes, "web_search output")
+		return fantasy.NewTextResponse(out), nil
+	})
 
-	toolScrape := openai.ChatCompletionToolUnionParam{
-		OfFunction: &openai.ChatCompletionFunctionToolParam{
-			Function: shared.FunctionDefinitionParam{
-				Name:        "web_scrape",
-				Description: param.NewOpt("Fetch a URL (via Jina reader) and return cleaned content."),
-				Strict:      param.NewOpt(true),
-				Parameters: shared.FunctionParameters{
-					"type": "object",
-					"properties": map[string]any{
-						"url": map[string]any{"type": "string"},
-					},
-					"required":             []string{"url"},
-					"additionalProperties": false,
-				},
-			},
-		},
-	}
+	toolScrape := fantasy.NewAgentTool("web_scrape", "Fetch a URL (via Jina reader) and return cleaned content.", func(ctx context.Context, input WebScrapeArgs, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		out, err := tools.WebScrapeWithToken(ctx, input.URL, jinaToken)
+		if err != nil {
+			sources.add("url", input.URL, "fetch error")
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("ERROR: %v", err)), nil
+		}
+		sources.add("url", input.URL, sourceConfidenceNote(out, time.Now()))
+		out = truncateRunesWithNote(out, maxToolOutputRunes, "web_scrape output")
+		return fantasy.NewTextResponse(out), nil
+	})
 
-	toolListFiles := openai.ChatCompletionToolUnionParam{
-		OfFunction: &openai.ChatCompletionFunctionToolParam{
-			Function: shared.FunctionDefinitionParam{
-				Name:        "list_files",
-				Description: param.NewOpt("List files/directories under the current working directory."),
-				// Strict schemas require "required" to include every property, which prevents optional args.
-				Strict: param.NewOpt(false),
-				Parameters: shared.FunctionParameters{
-					"type": "object",
-					"properties": map[string]any{
-						"path":           map[string]any{"type": "string", "description": "Relative directory path to list (default: .)"},
-						"recursive":      map[string]any{"type": "boolean", "description": "Recurse into subdirectories"},
-						"include_hidden": map[string]any{"type": "boolean", "description": "Include dotfiles and dot-directories"},
-						"max_entries":    map[string]any{"type": "integer", "description": "Maximum number of entries to return"},
-					},
-					"required":             []string{},
-					"additionalProperties": false,
-				},
-			},
-		},
-	}
+	toolListFiles := fantasy.NewAgentTool("list_files", "List files/directories under the current working directory.", func(ctx context.Context, input ListFilesArgs, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		path := strings.TrimSpace(input.Path)
+		if path == "" {
+			path = "."
+		}
+		sources.add("list_files", path, "directory")
+		out, err := tools.ListFiles(workDir, input.Path, input.Recursive, input.IncludeHidden, input.MaxEntries)
+		if err != nil {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("ERROR: %v", err)), nil
+		}
+		out = truncateRunesWithNote(out, maxToolOutputRunes, "list_files output")
+		return fantasy.NewTextResponse(out), nil
+	})
 
-	toolReadFile := openai.ChatCompletionToolUnionParam{
-		OfFunction: &openai.ChatCompletionFunctionToolParam{
-			Function: shared.FunctionDefinitionParam{
-				Name:        "read_file",
-				Description: param.NewOpt("Read a UTF-8/text file under the current working directory."),
-				// Keep optional max_bytes; strict schemas would require it to be mandatory.
-				Strict: param.NewOpt(false),
-				Parameters: shared.FunctionParameters{
-					"type": "object",
-					"properties": map[string]any{
-						"path":      map[string]any{"type": "string", "description": "Relative file path to read"},
-						"max_bytes": map[string]any{"type": "integer", "description": "Maximum bytes to return (default ~200k)"},
-					},
-					"required":             []string{"path"},
-					"additionalProperties": false,
-				},
-			},
-		},
-	}
+	toolReadFile := fantasy.NewAgentTool("read_file", "Read a UTF-8/text file under the current working directory.", func(ctx context.Context, input ReadFileArgs, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		sources.add("file", input.Path, "")
+		out, err := tools.ReadFile(workDir, input.Path, input.MaxBytes)
+		if err != nil {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("ERROR: %v", err)), nil
+		}
+		out = truncateRunesWithNote(out, maxToolOutputRunes, "read_file output")
+		return fantasy.NewTextResponse(out), nil
+	})
 
-	toolSearchFiles := openai.ChatCompletionToolUnionParam{
-		OfFunction: &openai.ChatCompletionFunctionToolParam{
-			Function: shared.FunctionDefinitionParam{
-				Name:        "search_files",
-				Description: param.NewOpt("Search within files under the current working directory. Prefer this to reading many files."),
-				// Optional args; keep non-strict.
-				Strict: param.NewOpt(false),
-				Parameters: shared.FunctionParameters{
-					"type": "object",
-					"properties": map[string]any{
-						"query":          map[string]any{"type": "string", "description": "Search query (regex by default unless regex=false)"},
-						"path":           map[string]any{"type": "string", "description": "Relative directory/file to search under (default: .)"},
-						"regex":          map[string]any{"type": "boolean", "description": "Treat query as regex (default: true)"},
-						"case_sensitive": map[string]any{"type": "boolean", "description": "Case-sensitive search (default: false)"},
-						"include_hidden": map[string]any{"type": "boolean", "description": "Include dotfiles and dot-directories"},
-						"glob":           map[string]any{"type": "string", "description": "Optional glob filter (ripgrep-style)"},
-						"max_matches":    map[string]any{"type": "integer", "description": "Maximum match lines to return"},
-						"max_bytes":      map[string]any{"type": "integer", "description": "Maximum bytes to return"},
-					},
-					"required":             []string{"query"},
-					"additionalProperties": false,
-				},
-			},
-		},
-	}
+	toolSearchFiles := fantasy.NewAgentTool("search_files", "Search within files under the current working directory. Prefer this to reading many files.", func(ctx context.Context, input SearchFilesArgs, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		path := strings.TrimSpace(input.Path)
+		if path == "" {
+			path = "."
+		}
+		sources.add("search_files", input.Query, "under "+path)
+		regex := true
+		if input.Regex != nil {
+			regex = *input.Regex
+		}
+		out, err := tools.SearchFiles(ctx, workDir, tools.SearchOptions{
+			Path:          input.Path,
+			Query:         input.Query,
+			Regex:         regex,
+			CaseSensitive: input.CaseSensitive,
+			IncludeHidden: input.IncludeHidden,
+			Glob:          input.Glob,
+			MaxMatches:    input.MaxMatches,
+			MaxBytes:      input.MaxBytes,
+		})
+		if err != nil {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("ERROR: %v", err)), nil
+		}
+		out = truncateRunesWithNote(out, maxToolOutputRunes, "search_files output")
+		return fantasy.NewTextResponse(out), nil
+	})
 
 	const maxModelCalls = 16
 	const maxToolCalls = 10
-	toolCallsSeen := 0
 	toolsDisabled := false
 
-	for i := 0; i < maxModelCalls; i++ {
-		if !toolsDisabled && toolCallsSeen >= maxToolCalls {
-			toolsDisabled = true
+	taskModel := lm.Model()
+
+	agent := fantasy.NewAgent(
+		lm,
+		fantasy.WithSystemPrompt(system),
+		fantasy.WithTools(toolSearch, toolScrape, toolListFiles, toolReadFile, toolSearchFiles),
+	)
+
+	call := fantasy.AgentStreamCall{
+		Prompt:   user,
+		StopWhen: []fantasy.StopCondition{fantasy.StepCountIs(maxModelCalls)},
+		PrepareStep: func(ctx context.Context, options fantasy.PrepareStepFunctionOptions) (context.Context, fantasy.PrepareStepResult, error) {
+			toolCallsSeen := countToolCalls(options.Steps)
+			if !toolsDisabled && toolCallsSeen >= maxToolCalls {
+				toolsDisabled = true
+				if report != nil {
+					report(Event{Kind: EventLLMResponse, TaskModel: taskModel, Message: "Tool budget exhausted; finalizing without more tool calls."})
+				}
+			}
+			if toolsDisabled {
+				msgs := append([]fantasy.Message{}, options.Messages...)
+				msgs = append(msgs, fantasy.NewSystemMessage("Do not call tools anymore. Provide the best possible final answer now."))
+				return ctx, fantasy.PrepareStepResult{Messages: msgs, DisableAllTools: true}, nil
+			}
+			return ctx, fantasy.PrepareStepResult{}, nil
+		},
+		OnStepStart: func(_ int) error {
 			if report != nil {
-				report(Event{Kind: EventLLMResponse, TaskModel: model, Message: "Tool budget exhausted; finalizing without more tool calls."})
+				report(Event{Kind: EventLLMRequest, TaskModel: taskModel, Message: "Calling model…"})
 			}
-			messages = append(messages, openai.SystemMessage("Do not call tools anymore. Provide the best possible final answer now."))
-		}
-
-		if report != nil {
-			report(Event{Kind: EventLLMRequest, TaskModel: model, Message: "Calling model…"})
-		}
-		params := openai.ChatCompletionNewParams{
-			Model:    shared.ChatModel(model),
-			Messages: messages,
-		}
-		if !toolsDisabled {
-			params.Tools = []openai.ChatCompletionToolUnionParam{toolSearch, toolScrape, toolListFiles, toolReadFile, toolSearchFiles}
-		}
-
-		resp, err := client.Chat.Completions.New(ctx, params)
-		if err != nil {
-			return Result{}, fmt.Errorf("agent completion: %w", err)
-		}
-		if len(resp.Choices) == 0 {
-			return Result{}, fmt.Errorf("agent returned no choices")
-		}
-
-		msg := resp.Choices[0].Message
-		messages = append(messages, msg.ToParam())
-		if report != nil {
-			tc := len(msg.ToolCalls)
-			if tc > 0 {
-				report(Event{Kind: EventLLMResponse, TaskModel: model, Message: fmt.Sprintf("Model requested %d tool call(s).", tc)})
-			} else {
-				report(Event{Kind: EventLLMResponse, TaskModel: model, Message: "Model responded with final text."})
+			return nil
+		},
+		OnStepFinish: func(step fantasy.StepResult) error {
+			if report != nil {
+				tc := len(step.Content.ToolCalls())
+				if tc > 0 {
+					report(Event{Kind: EventLLMResponse, TaskModel: taskModel, Message: fmt.Sprintf("Model requested %d tool call(s).", tc)})
+				} else {
+					report(Event{Kind: EventLLMResponse, TaskModel: taskModel, Message: "Model responded with final text."})
+				}
 			}
-		}
-
-		if len(msg.ToolCalls) == 0 {
-			return Result{Text: strings.TrimSpace(msg.Content)}, nil
-		}
-
-		toolCallsSeen += len(msg.ToolCalls)
-		for _, call := range msg.ToolCalls {
-			variant, ok := call.AsAny().(openai.ChatCompletionMessageFunctionToolCall)
-			if !ok {
-				messages = append(messages, openai.ToolMessage("ERROR: only function tool calls are supported", call.ID))
-				continue
-			}
-
+			return nil
+		},
+		OnToolCall: func(call fantasy.ToolCallContent) error {
 			if report != nil {
 				report(Event{
 					Kind:          EventToolCall,
-					TaskModel:     model,
-					ToolName:      variant.Function.Name,
-					ToolArguments: variant.Function.Arguments,
+					TaskModel:     taskModel,
+					ToolName:      call.ToolName,
+					ToolArguments: call.Input,
 				})
 			}
-
-			switch variant.Function.Name {
-			case "web_search":
-				var args WebSearchArgs
-				if err := json.Unmarshal([]byte(variant.Function.Arguments), &args); err != nil {
-					return Result{}, fmt.Errorf("web_search args parse: %w", err)
-				}
-				sources.add("web_search", args.Query, "query")
-				out, err := tools.WebSearchWithToken(ctx, args.Query, jinaToken)
-				if err != nil {
-					if report != nil {
-						report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolError: err.Error()})
-					}
-					out = fmt.Sprintf("ERROR: %v", err)
-				} else if report != nil {
-					report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolBytes: len(out)})
-				}
-				out = truncateRunesWithNote(out, maxToolOutputRunes, variant.Function.Name+" output")
-				messages = append(messages, openai.ToolMessage(out, variant.ID))
-			case "web_scrape":
-				var args WebScrapeArgs
-				if err := json.Unmarshal([]byte(variant.Function.Arguments), &args); err != nil {
-					return Result{}, fmt.Errorf("web_scrape args parse: %w", err)
-				}
-				out, err := tools.WebScrapeWithToken(ctx, args.URL, jinaToken)
-				if err != nil {
-					if report != nil {
-						report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolError: err.Error()})
-					}
-					sources.add("url", args.URL, "fetch error")
-					out = fmt.Sprintf("ERROR: %v", err)
-				} else if report != nil {
-					report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolBytes: len(out)})
-				}
-				if err == nil {
-					sources.add("url", args.URL, sourceConfidenceNote(out, time.Now()))
-				}
-				out = truncateRunesWithNote(out, maxToolOutputRunes, variant.Function.Name+" output")
-				messages = append(messages, openai.ToolMessage(out, variant.ID))
-			case "list_files":
-				var args ListFilesArgs
-				if err := json.Unmarshal([]byte(variant.Function.Arguments), &args); err != nil {
-					return Result{}, fmt.Errorf("list_files args parse: %w", err)
-				}
-				path := strings.TrimSpace(args.Path)
-				if path == "" {
-					path = "."
-				}
-				sources.add("list_files", path, "directory")
-				out, err := tools.ListFiles(workDir, args.Path, args.Recursive, args.IncludeHidden, args.MaxEntries)
-				if err != nil {
-					if report != nil {
-						report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolError: err.Error()})
-					}
-					out = fmt.Sprintf("ERROR: %v", err)
-				} else if report != nil {
-					report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolBytes: len(out)})
-				}
-				out = truncateRunesWithNote(out, maxToolOutputRunes, variant.Function.Name+" output")
-				messages = append(messages, openai.ToolMessage(out, variant.ID))
-			case "read_file":
-				var args ReadFileArgs
-				if err := json.Unmarshal([]byte(variant.Function.Arguments), &args); err != nil {
-					return Result{}, fmt.Errorf("read_file args parse: %w", err)
-				}
-				sources.add("file", args.Path, "")
-				out, err := tools.ReadFile(workDir, args.Path, args.MaxBytes)
-				if err != nil {
-					if report != nil {
-						report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolError: err.Error()})
-					}
-					out = fmt.Sprintf("ERROR: %v", err)
-				} else if report != nil {
-					report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolBytes: len(out)})
-				}
-				out = truncateRunesWithNote(out, maxToolOutputRunes, variant.Function.Name+" output")
-				messages = append(messages, openai.ToolMessage(out, variant.ID))
-			case "search_files":
-				var args SearchFilesArgs
-				if err := json.Unmarshal([]byte(variant.Function.Arguments), &args); err != nil {
-					return Result{}, fmt.Errorf("search_files args parse: %w", err)
-				}
-				path := strings.TrimSpace(args.Path)
-				if path == "" {
-					path = "."
-				}
-				sources.add("search_files", args.Query, "under "+path)
-				regex := true
-				if args.Regex != nil {
-					regex = *args.Regex
-				}
-				out, err := tools.SearchFiles(ctx, workDir, tools.SearchOptions{
-					Path:          args.Path,
-					Query:         args.Query,
-					Regex:         regex,
-					CaseSensitive: args.CaseSensitive,
-					IncludeHidden: args.IncludeHidden,
-					Glob:          args.Glob,
-					MaxMatches:    args.MaxMatches,
-					MaxBytes:      args.MaxBytes,
-				})
-				if err != nil {
-					if report != nil {
-						report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolError: err.Error()})
-					}
-					out = fmt.Sprintf("ERROR: %v", err)
-				} else if report != nil {
-					report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolBytes: len(out)})
-				}
-				out = truncateRunesWithNote(out, maxToolOutputRunes, variant.Function.Name+" output")
-				messages = append(messages, openai.ToolMessage(out, variant.ID))
-			default:
-				if report != nil {
-					report(Event{Kind: EventToolResult, TaskModel: model, ToolName: variant.Function.Name, ToolError: "unknown tool"})
-				}
-				messages = append(messages, openai.ToolMessage(fmt.Sprintf("ERROR: unknown tool %q", variant.Function.Name), variant.ID))
+			return nil
+		},
+		OnToolResult: func(result fantasy.ToolResultContent) error {
+			if report == nil {
+				return nil
 			}
-		}
+			toolBytes, toolErr := toolResultDetails(result)
+			report(Event{
+				Kind:      EventToolResult,
+				TaskModel: taskModel,
+				ToolName:  result.ToolName,
+				ToolBytes: toolBytes,
+				ToolError: toolErr,
+			})
+			return nil
+		},
 	}
 
-	// Last-chance: force a final response without tools rather than failing.
-	if report != nil {
-		report(Event{Kind: EventLLMResponse, TaskModel: model, Message: "Max turns reached; forcing final response."})
-	}
-	messages = append(messages, openai.SystemMessage("Provide the best possible final response now. Do not call tools."))
-	resp, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-		Model:    shared.ChatModel(model),
-		Messages: messages,
-	})
+	res, err := agent.Stream(ctx, call)
 	if err != nil {
-		return Result{}, fmt.Errorf("agent completion (final): %w", err)
+		return Result{}, fmt.Errorf("agent completion: %w", err)
 	}
-	if len(resp.Choices) == 0 {
-		return Result{}, fmt.Errorf("agent returned no choices (final)")
-	}
-	text := strings.TrimSpace(resp.Choices[0].Message.Content)
+	text := strings.TrimSpace(responseText(res.Response.Content))
 	text = appendSources(text, sources.render())
 	return Result{Text: text}, nil
 }
@@ -594,4 +435,50 @@ func truncateRunesWithNote(s string, maxRunes int, note string) string {
 	}
 	head := string(r[:maxRunes])
 	return head + "\n\n[TRUNCATED: " + note + " showing first " + strconv.Itoa(maxRunes) + " chars]"
+}
+
+func responseText(content fantasy.ResponseContent) string {
+	var b strings.Builder
+	for _, c := range content {
+		if text, ok := fantasy.AsContentType[fantasy.TextContent](c); ok {
+			b.WriteString(text.Text)
+		}
+	}
+	return b.String()
+}
+
+func countToolCalls(steps []fantasy.StepResult) int {
+	total := 0
+	for _, step := range steps {
+		total += len(step.Content.ToolCalls())
+	}
+	return total
+}
+
+func toolResultDetails(result fantasy.ToolResultContent) (bytes int, errMsg string) {
+	switch out := result.Result.(type) {
+	case fantasy.ToolResultOutputContentText:
+		return len(out.Text), ""
+	case fantasy.ToolResultOutputContentError:
+		if out.Error != nil {
+			return 0, out.Error.Error()
+		}
+		return 0, "tool error"
+	case fantasy.ToolResultOutputContentMedia:
+		return len(out.Data), ""
+	default:
+		if outText, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](result.Result); ok {
+			return len(outText.Text), ""
+		}
+		if outErr, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](result.Result); ok {
+			if outErr.Error != nil {
+				return 0, outErr.Error.Error()
+			}
+			return 0, "tool error"
+		}
+		if outMedia, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentMedia](result.Result); ok {
+			return len(outMedia.Data), ""
+		}
+	}
+	return 0, ""
 }
